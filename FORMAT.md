@@ -267,6 +267,26 @@ Its playlist clip's start/end offsets are f32 beats. FL 20 channel params (227/2
 i32 pan (0 centre, 6400 full right), i32 vol (12800 = 100% default, 25600 max), i32 ?, i32 mod X, i32 mod Y.
 (Event 221, 9 bytes, default `0, 500, 0`, is something else.)
 
+### FL 2026.2 (26.2.0.5858)
+From one song saved by FL 2025.1.5 and FL 2026.2 (a user's dubstep project; its mastering chain was edited between
+the saves, its instruments weren't). FL 2026.2 writes `0x80000001` in a field where older versions write 0 or −1, and
+bumps the state version. Undoing both gives FL 2025's bytes:
+
+- Fruity Wrapper: kind 13 (2026.1: 12). Records 31 and 32 start with `01 00 00 80` instead of `00 00 00 00`; set them
+  back to 0. OTT, Ozone Exciter and Ozone Impact then match byte for byte.
+- Sytrus: v26 (`[u16 3][u16 26][zlib]`, 2026.1: v25). Inflated, the u32 at 756 is `0x80000001` instead of −1. The f32
+  at 768 differs too, as it does between FL 8 and FL 6 saves; kept.
+- FPC: `03 e5 84 1e` instead of `03 e4 84 1e`, and the u32 at 44 is `0x80000001` instead of 0.
+- Event 53 (1 byte, 10) before 2 mixer slots' 201: new, dropped.
+- Patcher can hold 3x Osc from 2026.2 on; FL 2026.1 refuses the project ("3x Osc is not supported in Patcher"). For
+  older targets the 3x Osc, its wires and its canvas position are removed (`patcher_inner`).
+
+Patcher state: `[u32 4]` then records (u32 id, u64 length). Each inner plugin is a record 0 holding sub-records 5000
+(header: u32 kind 2 effect / 3 generator, u32 id at 4), 5004 / 5008 / 5010 (names, UTF-16), 5005 (the plugin's state,
+as on the rack), 5007, 5009s. Its ports take the ids after its own, up to the next plugin's. Wires are record-0
+groups whose 1300 record holds two port ids at 0 and 8; 1600 records hold canvas positions (plugin id at 0). The
+downgrade runs every inner 5005 through the same steps as a rack state of that plugin.
+
 ## Downgrade to FL 12.3 (`--flp 12.3.0.72`)
 Derived from newstuff / SolidInc saved by FL 12.3.0.72 vs FL 2026, plus the 26 FL 12.3 demo projects.
 `downgrade_matches_fl12_saves` checks the event sequence (newstuff: identical; SolidInc: identical apart

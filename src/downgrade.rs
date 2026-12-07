@@ -201,14 +201,17 @@ fn legacy_vst(plugin: &str, d: &[u8]) -> Vec<u8> {
 /// - record 2 byte 9: flag bit 0 set by 2026 on VST3s, cleared
 /// - record 53 (plugin data) VST3: sub-records 1, 3 (2) + a new 4 (parameter table), dropped
 /// - record 53 VST2 (starts f7 ff ff ff): byte 4 flag bit 0 set by 2026, cleared
+/// - FL 2026.2 writes kind 13: records 31 / 32 start with 0x80000001 where FL 2025 / 2026.1 wrote 0 (Ellie's
+///   "ordinary dubstep thing" saved by FL 2025.1.5 and 2026.2: every VST equal after that, OTT / Ozone byte for byte)
 fn wrapper_to_fl20(d: &[u8]) -> Option<Vec<u8>> {
-    if d.get(0..4)? != 12u32.to_le_bytes() {
+    if d.get(0..4)? != 12u32.to_le_bytes() && d.get(0..4)? != 13u32.to_le_bytes() {
         return None;
     }
     let mut recs: Vec<(u32, Vec<u8>)> = records(&d[4..])?.into_iter().map(|(i, b)| (i, b.to_vec())).collect();
     for (id, b) in &mut recs {
         match id {
             2 if b.len() > 9 => b[9] &= !1,
+            31 | 32 if b.starts_with(&[1, 0, 0, 0x80]) => b[..4].fill(0),
             53 if b.starts_with(&[1, 0, 0, 0]) => {
                 let subs: Vec<(u32, Vec<u8>)> =
                     records(&b[4..])?.into_iter().filter(|(i, _)| *i != 4).map(|(i, s)| (i, s.to_vec())).collect();
@@ -224,6 +227,84 @@ fn wrapper_to_fl20(d: &[u8]) -> Option<Vec<u8>> {
     let mut out = 10u32.to_le_bytes().to_vec();
     put_records(&mut out, &recs);
     Some(out)
+}
+
+/// Patcher state `[u32 4][records]`: each inner plugin is a record 0 holding sub-records 5000 (header), 5004 (name,
+/// UTF-16), 5005 (its state, as on a rack channel), ... Runs each inner state through the steps as that plugin's 213,
+/// so a 3x Osc or Parametric EQ 2 inside Patcher converts like one on the rack (Ellie's project: FL 20.6 refused
+/// "3x Osc is not supported in Patcher" with the inner v14 state left as is). None if the layout doesn't match.
+///
+/// FL before 2026.2 refuses 3x Osc inside Patcher ("not supported in Patcher", user-tested in FL 2026.1), so it is
+/// removed with its wires and canvas position. A plugin's id is the u32 at 4 of its 5000 header; its ports take the
+/// ids after it, up to the next plugin's. Wires: groups whose 1300 record holds two port ids at 0 and 8; canvas
+/// positions: 1600 records with the plugin id at 0. ponytail: the FL version that added 3x Osc support is assumed
+/// to be 2026.2 (the first save seen with one)
+fn patcher_inner(c: &mut Ctx, steps: &[&Step], d: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let Some(top) = d.get(4..).and_then(records) else { return Ok(None) };
+    let u32_at = |b: &[u8], o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+    fn plugin(r: &[u8]) -> Option<Vec<(u32, &[u8])>> {
+        records(r).filter(|s| s.first().is_some_and(|f| f.0 == 5000))
+    }
+    let mut ids: Vec<(u32, String)> = top
+        .iter()
+        .filter(|(rid, _)| *rid == 0)
+        .filter_map(|(_, r)| {
+            let subs = plugin(r)?;
+            Some((u32_at(subs[0].1, 4)?, subs.iter().find(|s| s.0 == 5004).map(|s| text(s.1)).unwrap_or_default()))
+        })
+        .collect();
+    ids.sort();
+    let next_free = top.iter().find(|(rid, _)| *rid == 1000).and_then(|(_, r)| u32_at(r, 0)).unwrap_or(u32::MAX);
+    let gone: Vec<std::ops::Range<u32>> = ids
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, n))| n == "3x Osc")
+        .map(|(k, (id, _))| *id..ids.get(k + 1).map_or(next_free, |x| x.0))
+        .collect();
+    let hit = |x: Option<u32>| x.is_some_and(|x| gone.iter().any(|g| g.contains(&x)));
+    if !gone.is_empty() {
+        c.warnings.push(format!("{} 3x Osc inside Patcher removed with its wires (FL before 2026.2 doesn't allow it)", gone.len()));
+    }
+    let outer = std::mem::take(&mut c.plugin);
+    let mut recs = Vec::with_capacity(top.len());
+    for (rid, r) in top {
+        if rid == 0 {
+            if let Some(g) = records(r) {
+                let wire = g.iter().find(|s| s.0 == 1300).is_some_and(|s| hit(u32_at(s.1, 0)) || hit(u32_at(s.1, 8)));
+                let pos = g.iter().find(|s| s.0 == 1600).is_some_and(|s| hit(u32_at(s.1, 0)));
+                let own = g.first().is_some_and(|f| f.0 == 5000) && hit(u32_at(g[0].1, 4));
+                if wire || pos || own {
+                    continue;
+                }
+            }
+        }
+        let subs = if rid == 0 { plugin(r) } else { None };
+        let Some(subs) = subs else {
+            recs.push((rid, r.to_vec()));
+            continue;
+        };
+        c.plugin = subs.iter().find(|s| s.0 == 5004).map(|s| text(s.1)).unwrap_or_default();
+        let mut nsubs = Vec::with_capacity(subs.len());
+        for (sid, s) in subs {
+            let mut s = s.to_vec();
+            if sid == 5005 {
+                let mut id = 213u8;
+                for st in steps {
+                    if !(st.event)(c, &mut id, &mut s)? {
+                        break;
+                    }
+                }
+            }
+            nsubs.push((sid, s));
+        }
+        let mut nr = Vec::new();
+        put_records(&mut nr, &nsubs);
+        recs.push((rid, nr));
+    }
+    c.plugin = outer;
+    let mut out = d[..4].to_vec();
+    put_records(&mut out, &recs);
+    Ok(Some(out))
 }
 
 /// Converts an FLP (FL 25 or 26) to the given FL 20.x / 12.3 version string, e.g. "20.6.2.1549".
@@ -293,6 +374,11 @@ pub fn downgrade(b: &[u8], target: &str, force: bool) -> Result<(Vec<u8>, Vec<St
                 }
             }
             _ => {}
+        }
+        if id == 213 && c.plugin == "Patcher" {
+            if let Some(n) = patcher_inner(&mut c, &steps, &d)? {
+                d = n;
+            }
         }
         for s in &steps {
             if !(s.event)(&mut c, &mut id, &mut d)? {
@@ -496,6 +582,21 @@ fn to_20_9(c: &mut Ctx, id: &mut u8, d: &mut Vec<u8>) -> Result<bool, String> {
             Some(n) => *d = n,
             None => c.bad_vsts += 1,
         },
+        // FPC 0x1e84e503 (FL 2026.2) = 0x1e84e403 (FL 2025 / 2026.1) with the u32 at 44 0x80000001 where those have 0
+        // (Ellie's project: the same field change as Sytrus and the wrappers; FL 2025.1.5 vs 2026.2 saves)
+        213 if c.plugin == "FPC" && d.starts_with(&[0x03, 0xe5, 0x84, 0x1e]) => {
+            d[1] = 0xe4;
+            if d.get(44..48) == Some(&[1, 0, 0, 0x80]) {
+                d[44..48].fill(0);
+            }
+        }
+        // Sytrus v26 (FL 2026.2) = v25 with the u32 at 756 0x80000001 where v25 has -1 (all 7 patches of Ellie's project,
+        // FL 2025.1.5 vs 2026.2 saves; the f32 at 768 also differs, as between FL 8 and FL 6 saves: kept)
+        213 if c.plugin == "Sytrus" => zlib_state(c, d, &[("Sytrus", 26)], |_, s| {
+            if s.get(756..760) == Some(&[1, 0, 0, 0x80]) {
+                s[756..760].fill(0xff);
+            }
+        }),
         // Parametric EQ 2: append-only. v3 = 309 B (<= 20.7), v6 = 350 B (20.8+), v8 = 354 B
         // (21+); every SolidInc instance truncates to FL's own 20.6 / 20.9 bytes. Left at v8,
         // FL 20.6 froze and played noise (user-tested).
