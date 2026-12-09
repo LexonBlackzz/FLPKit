@@ -419,6 +419,10 @@ pub struct Project {
     pub warnings: Vec<String>,
     pub cut_remainder: bool, // FL's export option "Cut remainder": the tail ends 1 tick after the song
     pub zero_vel_as_one: bool, // write velocity-0 note-ons (read as note-offs by players) as velocity 1
+    /// FL 21+'s own export: only MIDI Out channels, other generators need "Prepare for MIDI export" first (Goofy FL 21:
+    /// its Kick / Clap samplers play but aren't in FL's file). Off: every channel that plays notes (players, and FL
+    /// Keys, which FL can be set to export)
+    pub midi_out_only: bool,
     auto_cache: std::sync::OnceLock<HashMap<u16, Vec<MidiEvent>>>, // playlist automation per channel
 }
 
@@ -909,14 +913,14 @@ impl Project {
         Events { p: self, pats, ons, offs: BinaryHeap::new(), only, auto: auto.into_iter().peekable() }
     }
 
-    /// Rack channels FL exports, in rack order: those that play notes (FL 21+: MIDI Out only), and every MIDI Out.
+    /// Rack channels FL exports, in rack order: those that play notes (with `midi_out_only` on FL 21+: MIDI Out only),
+    /// and every MIDI Out.
     pub fn used_channels(&self) -> Vec<u16> {
         let mut s = BTreeSet::new();
-        // FL 21+ exports MIDI Out channels only: other generators need "Prepare for MIDI export" first (Goofy FL 21:
-        // its Kick / Clap samplers play but aren't in FL's export). ponytail: FL 12.x / 20.x not checked, no sample
+        // `midi_out_only`: FL 21+ exports MIDI Out channels only. ponytail: FL 12.x / 20.x not checked, no sample
         // project plays a sampler there
         let major = self.version.split('.').next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-        let exported = |ch: u16| major < 21 || self.channels.get(ch as usize).is_some_and(|c| c.plugin == "MIDI Out");
+        let exported = |ch: u16| !self.midi_out_only || major < 21 || self.channels.get(ch as usize).is_some_and(|c| c.plugin == "MIDI Out");
         for c in &self.clips {
             let notes = self.patterns.get(&c.pattern).map(|p| &p.notes[..]).unwrap_or_default();
             s.extend(notes.iter().filter(|n| c.at(n.pos).is_some()).map(|n| n.chan).filter(|&ch| exported(ch)));

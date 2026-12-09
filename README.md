@@ -26,6 +26,8 @@ flpkit midi song.flp -o out.mid --cut
 
 `--cut` matches FL's "Cut remainder" export option. `--zero-vel` writes velocity-0 notes as velocity 1.
 
+`flpkit` exports every channel that plays notes. FL 21 and later export only MIDI Out channels unless you prepare the others for MIDI export. Add `--midi-out-only` to match that.
+
 ## Downgrading
 
 Back up your project first. Each step rewrites the file for the older version and drops or substitutes what that version lacks. The tool prints a warning for each loss.

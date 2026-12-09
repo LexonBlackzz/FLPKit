@@ -1,8 +1,9 @@
-//! flpkit midi <in.flp> [-o out.mid] [--cut] [--zero-vel]
-//!     --cut: FL's "Cut remainder" export option; --zero-vel: velocity-0 notes as velocity 1
+//! flpkit midi <in.flp> [-o out.mid] [--cut] [--zero-vel] [--midi-out-only]
+//!     --cut: FL's "Cut remainder" export option; --zero-vel: velocity-0 notes as velocity 1;
+//!     --midi-out-only: FL 21+'s own rule, only MIDI Out channels
 //! flpkit downgrade <in.flp> --to <version> [--force] [-o out.flp]
 //!     version: 20.9, 20.6, 12.3, 11.1, 8.0, 7.0, 6.0, 5.0, 4.5, 3.5 or a full 20.x / 12.3 version string (e.g. 20.6.2.1549)
-const USAGE: &str = "usage: flpkit midi <in.flp> [-o out.mid] [--cut] [--zero-vel]
+const USAGE: &str = "usage: flpkit midi <in.flp> [-o out.mid] [--cut] [--zero-vel] [--midi-out-only]
        flpkit downgrade <in.flp> --to <20.9|20.6|12.3|11.1|8.0|7.0|6.0|5.0|4.5|3.5|full version> [--force] [-o out.flp]";
 
 /// Short target names -> the version string written into the project (builds the rules were checked against)
@@ -21,6 +22,7 @@ fn main() {
             let mut proj = flparser::Project::parse(&bytes).unwrap_or_else(|e| fail(&format!("{input}: {e}")));
             proj.cut_remainder = flag("--cut");
             proj.zero_vel_as_one = flag("--zero-vel");
+            proj.midi_out_only = flag("--midi-out-only");
             let out = opt("-o").unwrap_or_else(|| p.with_extension("mid").to_string_lossy().into());
             (proj.to_smf(), proj.warnings, format!("MIDI (from FL {})", proj.version), out)
         }
